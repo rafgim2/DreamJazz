@@ -108,9 +108,9 @@
     <select id="midi-out"></select>
 
     <!-- Botones re-mapeo -->
-    <button id="enable-button" class="standard">Habilitar re-mapeo</button>
+    <button id="enable-button" class="standard" disabled>Habilitar re-mapeo</button>
     <button id="disable-button" class="standard" disabled>Desactivar re-mapeo</button>
-    <div id="status">Estado: esperando conexión MIDI…</div>
+    <div id="status" role="status" aria-live="polite">Estado: esperando conexión MIDI…</div>
   </div>
 
   <script>
@@ -161,66 +161,72 @@
     rootButtons.forEach(btn => btn.addEventListener('click', () => selectRoot(parseInt(btn.dataset.root))));
     typeButtons.forEach(btn => btn.addEventListener('click', () => selectType(btn.dataset.type)));
 
+    const sounding = new Map(), pedals = new Set();
+    function send(data, output=chosenOutput) {
+      if (!output || output.state === 'disconnected') return false;
+      try { output.send(data); return true; } catch (e) { statusEl.textContent='Salida MIDI no disponible.'; return false; }
+    }
+    function releaseAll(output=chosenOutput) {
+      sounding.forEach((count,k)=>{ const [ch,n]=k.split(':').map(Number); send([0x80|ch,n,0],output); });
+      pedals.forEach(ch=>send([0xB0|ch,64,0],output));
+      sounding.clear(); activeNotesMap.clear(); pedals.clear();
+    }
+    function disableRemap(message='Estado: re-mapeo desactivado.') {
+      if (chosenInput) chosenInput.onmidimessage=null;
+      releaseAll();
+      if (isRemapOn) send([0xB0,122,127]);
+      isRemapOn=false; btnEnable.disabled=!chosenInput||!chosenOutput;
+      btnDisable.disabled=true; statusEl.textContent=message;
+    }
     function onMIDISuccess(access) {
-      midiAccess = access;
-      statusEl.textContent = 'Estado: Web MIDI inicializado.';
-      updateDeviceLists();
-      midiAccess.onstatechange = updateDeviceLists;
+      midiAccess=access; updateDeviceLists();
+      midiAccess.onstatechange=updateDeviceLists;
     }
     function onMIDIFailure(err) {
-      statusEl.textContent = 'ERROR: No se pudo acceder a Web MIDI — ' + err;
-      statusEl.style.color = 'red';
+      statusEl.textContent='ERROR: No se pudo acceder a Web MIDI. Revisa los permisos.';
+      statusEl.style.color='#f28a82';
     }
     function updateDeviceLists() {
-      selInput.innerHTML = '';
-      selOutput.innerHTML = '';
-      midiAccess.inputs.forEach(port => {
-        const opt = document.createElement('option'); opt.value = port.id;
-        opt.textContent = port.name + ' [' + port.manufacturer + ']';
-        selInput.appendChild(opt);
-      });
-      midiAccess.outputs.forEach(port => {
-        const opt = document.createElement('option'); opt.value = port.id;
-        opt.textContent = port.name + ' [' + port.manufacturer + ']';
-        selOutput.appendChild(opt);
-      });
-      if (!chosenInput && midiAccess.inputs.size > 0) {
-        const id = midiAccess.inputs.keys().next().value;
-        selInput.value = id; chosenInput = midiAccess.inputs.get(id);
+      const wasIn=chosenInput?.id, wasOut=chosenOutput?.id;
+      function list(select, ports, oldId) {
+        select.replaceChildren();
+        const available=Array.from(ports.values()).filter(p=>p.state!=='disconnected');
+        available.forEach(port=>{
+          const opt=document.createElement('option'); opt.value=port.id;
+          opt.textContent=port.name+(port.manufacturer?' ['+port.manufacturer+']':''); select.appendChild(opt);
+        });
+        if (available.some(p=>p.id===oldId)) select.value=oldId;
+        if(!available.length){ const opt=document.createElement('option'); opt.textContent='No hay dispositivos MIDI'; opt.disabled=true; select.appendChild(opt); }
+        return available.find(p=>p.id===select.value)||null;
       }
-      if (!chosenOutput && midiAccess.outputs.size > 0) {
-        const id = midiAccess.outputs.keys().next().value;
-        selOutput.value = id; chosenOutput = midiAccess.outputs.get(id);
-      }
+      const nextIn=list(selInput,midiAccess.inputs,wasIn);
+      const nextOut=list(selOutput,midiAccess.outputs,wasOut);
+      const changed=nextIn!==chosenInput||nextOut!==chosenOutput;
+      if (isRemapOn && changed) disableRemap('Dispositivo cambiado o desconectado. Vuelve a activar el re-mapeo.');
+      chosenInput=nextIn; chosenOutput=nextOut;
+      btnEnable.disabled=isRemapOn||!chosenInput||!chosenOutput;
+      if (!isRemapOn && (!chosenInput||!chosenOutput)) statusEl.textContent='Conecta una entrada y una salida MIDI.';
+      else if (!isRemapOn && statusEl.textContent.startsWith('Estado: esperando')) statusEl.textContent='MIDI listo. Activa el re-mapeo.';
     }
-    selInput.addEventListener('change', () => {
-      chosenInput = midiAccess.inputs.get(selInput.value);
-      if (isRemapOn) chosenInput.onmidimessage = handleMIDIMessage;
-    });
-    selOutput.addEventListener('change', () => {
-      chosenOutput = midiAccess.outputs.get(selOutput.value);
-    });
-
-    btnEnable.addEventListener('click', () => {
-      chosenInput = midiAccess.inputs.get(selInput.value);
-      chosenOutput = midiAccess.outputs.get(selOutput.value);
-      if (!chosenInput || !chosenOutput) return alert('Selecciona entrada y salida.');
-      chosenOutput.send([0xB0,122,0]);
-      activeNotesMap.clear();
-      chosenInput.onmidimessage = handleMIDIMessage;
+    function changePort() {
+      if (!midiAccess) return;
+      if (isRemapOn) disableRemap('Selección cambiada. Vuelve a activar el re-mapeo.');
+      chosenInput=midiAccess.inputs.get(selInput.value)||null;
+      chosenOutput=midiAccess.outputs.get(selOutput.value)||null;
+      btnEnable.disabled=!chosenInput||!chosenOutput;
+    }
+    selInput.addEventListener('change',changePort);
+    selOutput.addEventListener('change',changePort);
+    btnEnable.addEventListener('click',()=>{
+      if (!chosenInput||!chosenOutput) return;
+      if (!send([0xB0,122,0])) return;
+      activeNotesMap.clear(); sounding.clear(); pedals.clear();
+      chosenInput.onmidimessage=handleMIDIMessage;
       isRemapOn=true; btnEnable.disabled=true; btnDisable.disabled=false;
       statusEl.textContent='Estado: Re-mapeo activo.';
     });
-    btnDisable.addEventListener('click', () => {
-      if (chosenInput) chosenInput.onmidimessage=null;
-      if (chosenOutput) {
-        chosenOutput.send([0xB0,122,127]);
-        activeNotesMap.forEach(n => chosenOutput.send([0x80,n,0]));
-        activeNotesMap.clear();
-      }
-      isRemapOn=false; btnEnable.disabled=false; btnDisable.disabled=true;
-      statusEl.textContent='Estado: re-mapeo desactivado.';
-    });
+    btnDisable.addEventListener('click',()=>disableRemap());
+    window.addEventListener('pagehide',()=>{ if (isRemapOn) disableRemap(); });
 
     function getScaleForChord() {
       const intervals = SCALE_INTERVALS[currentType]||[];
@@ -276,22 +282,41 @@ function mapToScale(originalNoteNumber) {
   return null;
 }
 
-    function handleMIDIMessage(e){
-      const [st,n,v]=e.data, cmd=st&0xF0;
-      if(cmd===0xB0){chosenOutput.send(e.data);return;}
+    function handleMIDIMessage(e) {
+      if (!isRemapOn || !chosenOutput) return;
+      const [st,n,v]=e.data, cmd=st&0xF0,ch=st&15,key=ch+':'+n;
+      if (cmd===0xB0) {
+        if (n===64) { if(v>=64) pedals.add(ch); else pedals.delete(ch); }
+        if (n===120||n===123) {
+          for(const k of activeNotesMap.keys()) if(k.startsWith(ch+':')) activeNotesMap.delete(k);
+          for(const k of sounding.keys()) if(k.startsWith(ch+':')) sounding.delete(k);
+        }
+        send(e.data); return;
+      }
       if(cmd===0x90&&v>0){
         const r=mapToScale(n);
-        if(r!==null){activeNotesMap.set(n,r);chosenOutput.send([0x90| (st&0x0F),r,v]);}
-      } else if(cmd===0x80||(cmd===0x90&&v===0)){
-        if(activeNotesMap.has(n)){
-          const r=activeNotesMap.get(n);
-          chosenOutput.send([0x80| (st&0x0F),r,0]);activeNotesMap.delete(n);
+        if(r!==null){
+          // Repeated note-on without an off: release the previous mapping first.
+          if (activeNotesMap.has(key)) releaseNote(key,ch);
+          if(send([0x90|ch,r,v])){
+            activeNotesMap.set(key,r); const rk=ch+':'+r;
+            sounding.set(rk,(sounding.get(rk)||0)+1);
+          }
         }
-      }
+      } else if(cmd===0x80||(cmd===0x90&&v===0)) releaseNote(key,ch);
+      else if(cmd===0xD0||cmd===0xE0||cmd===0xC0) send(e.data);
+    }
+    function releaseNote(key,ch) {
+      if(!activeNotesMap.has(key)) return;
+      const r=activeNotesMap.get(key), rk=ch+':'+r;
+      activeNotesMap.delete(key);
+      const refs=(sounding.get(rk)||1)-1;
+      if(refs>0) sounding.set(rk,refs);
+      else { sounding.delete(rk); send([0x80|ch,r,0]); }
     }
 
     if(navigator.requestMIDIAccess) navigator.requestMIDIAccess({sysex:false}).then(onMIDISuccess,onMIDIFailure);
-    else{statusEl.textContent='ERROR: Tu navegador no soporta Web MIDI.';statusEl.style.color='red';}
+    else{statusEl.textContent='ERROR: Tu navegador no soporta Web MIDI.';statusEl.style.color='#f28a82';}
   </script>
 </body>
 </html>
